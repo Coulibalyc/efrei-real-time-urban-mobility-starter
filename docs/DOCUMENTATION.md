@@ -87,7 +87,8 @@ Exemple, cas d'usage du sujet : `GET /api/vehicles?max_battery=20`.
 |---|---|---|
 | `sonar-token` | Secret text | jeton d'analyse SonarQube |
 | `dockerhub-creds` | Username/password | identifiant + access token Docker Hub |
-| `deploy-ssh` | SSH private key | utilisateur `deploy` sur le serveur K3s |
+| `deploy-ssh` | SSH private key | utilisateur `deploy` sur la VM de dev (K3s) |
+| `prod-ssh` | SSH private key | utilisateur `deploy` sur la VM de prod (Docker Compose) |
 
 Aucune valeur secrète n'est dans le dépôt. Le Secret Kubernetes `mobility-secrets` est créé à la main (`k8s/secret.example.yaml` = modèle sans valeur).
 
@@ -108,6 +109,10 @@ Images `python:3.12-slim`, dépendances installées avant la copie du code (cach
 - Vérification : `kubectl -n mobility get pods,svc,pvc,endpoints,ingress`.
 - Mise à jour : automatique par Jenkins (rolling update, `maxUnavailable: 0` sur l'API).
 - Rollback : `kubectl -n mobility rollout history deployment/backend` puis `kubectl -n mobility rollout undo deployment/backend [--to-revision=N]`.
+
+## 8 bis. Production (Docker Compose)
+
+Deux VM Multipass : `tp-cicd` (dev : Jenkins, SonarQube, K3s) et `tp-cicd-prod` (prod : uniquement Docker, `docker-compose.yml` et `.env`). `docker-compose.yml` lance en production les images publiées sur Docker Hub (`tito2025/urban-mobility-*:<build>-<commit>`), sans build local : healthchecks, `restart: always`, réseaux séparés (bases non exposées), limites de ressources, rotation des logs, secrets dans `~/prod/.env` sur la VM de prod. Branche `dev` → K3s (recette) ; branche `main` → production : le job Jenkins `urban-mobility-prod` se connecte en SSH (credential `prod-ssh`) à la VM de prod et lance `docker compose pull && up -d`. Procédure, mise à jour et rollback : `docs/PRODUCTION.md`.
 
 ## 9. Cassandra : réplication et cohérence
 

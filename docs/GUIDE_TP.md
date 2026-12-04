@@ -2,6 +2,8 @@
 
 > Pour : Mac Apple Silicon (M5) + VM Ubuntu 24.04 arm64 avec **Multipass**.
 > Tout le TP tourne **dans la VM** `tp-cicd`. Le Mac sert seulement à ouvrir le navigateur.
+>
+> 🌐 **Ouvre les URL de la VM (`http://IP_VM...`) avec Safari.** Sur ton Mac, Chrome passe par un proxy qui bloque l'IP de la VM.
 
 ---
 
@@ -40,7 +42,8 @@ Ce que je t'ai déjà préparé (dans le zip) :
 | `frontend/` | Dashboard Streamlit (8 KPI, carte, 5 graphiques, filtres, actualisation) |
 | `common/` | Configuration + schéma PostgreSQL partagés |
 | `tests/` | 57 tests pytest, couverture ≈ 96 % |
-| `*/Dockerfile`, `docker-compose.yml` | Images Docker + lancement local |
+| `*/Dockerfile`, `docker-compose.dev.yml` | Images Docker + lancement local (dev) |
+| `docker-compose.yml`, `.env.prod.example` | **Production** avec les images Docker Hub (voir `docs/PRODUCTION.md`) |
 | `jenkins/` | Image Jenkins + docker compose Jenkins/SonarQube |
 | `Jenkinsfile`, `sonar-project.properties` | Pipeline CI/CD + config Sonar |
 | `k8s/` | Manifests Kubernetes (app + Cassandra StatefulSet 3 nœuds) |
@@ -146,10 +149,10 @@ unzip -o ~/tp-cicd-projet.zip -d .     # écrase les fichiers du starter par les
 git status                             # tu vois les nouveaux fichiers
 ```
 
-4. Remplace `tito2025` partout par ton identifiant Docker Hub :
+4. Remplace `TON_USER_DOCKERHUB` partout par ton identifiant Docker Hub :
 
 ```bash
-grep -rl tito2025 . --exclude-dir=.git | xargs sed -i 's/tito2025/ton-user-dockerhub/g'
+grep -rl TON_USER_DOCKERHUB . --exclude-dir=.git | xargs sed -i 's/TON_USER_DOCKERHUB/ton-user-dockerhub/g'
 ```
 
 5. Premier commit (fais des commits clairs, c'est noté) :
@@ -195,9 +198,9 @@ python -m starter.main
 ```bash
 cp .env.example .env
 nano .env                          # mets un vrai POSTGRES_PASSWORD (le .env n'est jamais commité)
-docker compose up -d --build
-docker compose ps                  # attendre que cassandra soit "healthy" (~1-2 min)
-docker compose logs -f pipeline    # tu dois voir "Snapshot OK : {...}"  (Ctrl+C pour sortir)
+docker compose -f docker-compose.dev.yml up -d --build
+docker compose -f docker-compose.dev.yml ps   # attendre que cassandra soit "healthy" (~1-2 min)
+docker compose -f docker-compose.dev.yml logs -f pipeline    # tu dois voir "Snapshot OK : {...}"  (Ctrl+C pour sortir)
 ```
 
 **Vérifier** depuis le **Mac** (remplace IP_VM) :
@@ -206,7 +209,7 @@ docker compose logs -f pipeline    # tu dois voir "Snapshot OK : {...}"  (Ctrl+C
 
 Quand c'est bon, libère la mémoire :
 ```bash
-docker compose down                # (ajoute -v pour effacer aussi les données)
+docker compose -f docker-compose.dev.yml down   # (ajoute -v pour effacer aussi les données)
 ```
 
 ---
@@ -439,10 +442,23 @@ Test parlant pour la vidéo : lance `./scripts/cassandra_tests.sh s2` → le pan
 
 ---
 
+## Étape 14 — Mise en production avec Docker Compose
+
+Tout est expliqué dans **`docs/PRODUCTION.md`** : créer une 2e VM `tp-cicd-prod` (Docker + `docker-compose.yml` + `.env` uniquement), la relier à Jenkins en SSH (`prod-ssh`), fusionner `dev` dans `main` et créer le job Jenkins `urban-mobility-prod`.
+
+---
+
 ## Dépannage rapide
 
 | Symptôme | Solution |
 |---|---|
+| Étape Tests rouge alors que pytest passe : `duplicate element … __init__.py` dans `coverage.xml` | bug du plugin Coverage de Jenkins : `ignoreParsingErrors: true` sur `recordCoverage` + `*/__init__.py` exclu dans `.coveragerc` (déjà corrigé dans le zip) |
+| Webhook SonarQube refusé / Quality Gate bloqué « pending » sur SonarQube récent | SonarQube refuse par défaut les webhooks vers une adresse locale : *Administration → Configuration → General Settings → Security* → désactiver la validation des URL de webhook locales, puis recréer le webhook `http://jenkins:8080/sonarqube-webhook/` |
+| Push Docker Hub : `denied: requested access to the resource is denied` | `DOCKERHUB_USER` du Jenkinsfile différent du compte de `dockerhub-creds`, ou token créé en lecture seule (il faut *Read & Write*) |
+| Déploiement : `Permission denied (publickey)` | tester depuis le conteneur : `docker exec -it jenkins ssh -i /chemin/cle deploy@host.docker.internal` ; vérifier `/home/deploy/.ssh/authorized_keys` (propriétaire `deploy`, droits 600) et que le credential `deploy-ssh` a bien le username `deploy` |
+| Déploiement : `ssh: connect to host host.docker.internal port 22: Connection refused / timed out` | remplacer `DEPLOY_HOST` dans le Jenkinsfile par l'IP de la VM (ex. `192.168.252.2`) |
+| Déploiement : `kubectl: The connection to the server localhost:8080 was refused` | le kubeconfig de `deploy` manque : refaire la copie de `/etc/rancher/k3s/k3s.yaml` vers `/home/deploy/.kube/config` (étape 8.1) |
+| Pods backend/pipeline en `CrashLoopBackOff`, erreur de connexion PostgreSQL | mot de passe avec `@ : / #` : il casse `DATABASE_URL`. Recréer le Secret avec un mot de passe alphanumérique |
 | Pod `Pending` | manque de RAM : `kubectl describe pod ...` ; arrête SonarQube ou augmente la VM |
 | `cassandra-1` redémarre en boucle | attendre : un nœud ne démarre qu'après le précédent ; `kubectl logs cassandra-1` |
 | SonarQube ne démarre pas | vérifier `sysctl vm.max_map_count` (524288) ; `docker logs sonarqube` |
@@ -450,4 +466,5 @@ Test parlant pour la vidéo : lance `./scripts/cassandra_tests.sh s2` → le pan
 | `permission denied` sur docker.sock dans Jenkins | le service jenkins doit avoir `user: root` (déjà dans le compose) |
 | Jenkins : `Host key verification failed` | c'est géré par `StrictHostKeyChecking=accept-new` ; sinon tester `ssh deploy@host.docker.internal` depuis `docker exec -it jenkins bash` |
 | Pipeline `ImagePullBackOff` | tag/utilisateur Docker Hub incorrect dans le Jenkinsfile ou image privée |
+| Page de la VM inaccessible dans Chrome | utiliser **Safari** (Chrome passe par un proxy qui bloque l'IP de la VM) |
 | IP de la VM changée après redémarrage | `multipass info tp-cicd` et utiliser la nouvelle IP |

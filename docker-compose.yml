@@ -1,62 +1,117 @@
-# Lancement LOCAL de l'application (test avant Kubernetes).
-#   cp .env.example .env   puis   docker compose up -d --build
-# Ici Cassandra n'a qu'UN nœud (RF=1) : la réplication RF=3 se fait sur K3s.
+# =============================================================================
+#  PRODUCTION — Real-Time Urban Mobility Intelligence
+# =============================================================================
+#  Aucune image n'est construite ici : on lance les images VALIDÉES par Jenkins
+#  (tests + Quality Gate SonarQube) et publiées sur Docker Hub, avec un tag
+#  traçable <build>-<commit>.
+#
+#  Lancement (sur le serveur) :
+#     cp .env.prod.example .env      # puis remplir les valeurs (jamais commité)
+#     docker compose pull            # récupère les images depuis Docker Hub
+#     docker compose up -d
+#  Mise à jour  : changer IMAGE_TAG dans .env, puis  docker compose up -d
+#  Retour arrière : remettre l'ancien IMAGE_TAG, puis docker compose up -d
+# =============================================================================
+
+name: urban-mobility-prod
+
+x-common: &common
+  restart: always                     # redémarre après un crash ou un reboot du serveur
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }   # les logs ne remplissent pas le disque
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql+psycopg://mobility:${POSTGRES_PASSWORD}@postgres:5432/mobility
+  APP_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
 services:
+  # ---------------------------------------------------------------- stockage
   postgres:
+    <<: *common
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: mobility
       POSTGRES_USER: mobility
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?définir POSTGRES_PASSWORD dans .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD manquant dans .env}
     volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [backend]               # pas de port publié : base invisible de l'extérieur
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U mobility"]
-      interval: 5s
-      retries: 20
+      interval: 10s
+      retries: 10
+    deploy:
+      resources: { limits: { memory: 512m, cpus: "0.5" } }
 
   cassandra:
+    <<: *common
     image: cassandra:4.1
     environment:
-      MAX_HEAP_SIZE: 512M
-      HEAP_NEWSIZE: 128M
+      CASSANDRA_CLUSTER_NAME: mobility-prod
       CASSANDRA_DC: dc1
       CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
     volumes: [cassdata:/var/lib/cassandra]
+    networks: [backend]
     healthcheck:
       test: ["CMD-SHELL", "cqlsh -e 'describe keyspaces' >/dev/null"]
-      interval: 15s
+      interval: 20s
       retries: 20
-      start_period: 60s
+      start_period: 90s
+    deploy:
+      resources: { limits: { memory: 1200m, cpus: "1" } }
 
+  # ---------------------------------------------------------------- application
   pipeline:
-    build: { context: ., dockerfile: data_pipeline/Dockerfile }
+    <<: *common
+    image: ${DOCKERHUB_USER:?DOCKERHUB_USER manquant}/urban-mobility-pipeline:${IMAGE_TAG:?IMAGE_TAG manquant}
     environment:
-      DATABASE_URL: postgresql+psycopg://mobility:${POSTGRES_PASSWORD}@postgres:5432/mobility
+      <<: *app-env
       CASSANDRA_HOSTS: cassandra
-      CASSANDRA_RF: "1"
+      CASSANDRA_RF: "1"               # 1 seul nœud ici ; la réplication RF=3 est sur K3s
       CASSANDRA_CONSISTENCY: ONE
-      INGEST_INTERVAL_SECONDS: ${INGEST_INTERVAL_SECONDS:-120}
+      INGEST_INTERVAL_SECONDS: ${INGEST_INTERVAL_SECONDS:-300}
+    networks: [backend]
     depends_on:
       postgres: { condition: service_healthy }
       cassandra: { condition: service_healthy }
-    restart: unless-stopped
+    deploy:
+      resources: { limits: { memory: 512m, cpus: "0.5" } }
 
   backend:
-    build: { context: ., dockerfile: backend/Dockerfile }
-    environment:
-      DATABASE_URL: postgresql+psycopg://mobility:${POSTGRES_PASSWORD}@postgres:5432/mobility
-    ports: ["8000:8000"]
+    <<: *common
+    image: ${DOCKERHUB_USER}/urban-mobility-backend:${IMAGE_TAG}
+    environment: *app-env
+    ports: ["${API_PORT:-8000}:8000"]
+    networks: [backend, frontend]
     depends_on:
       postgres: { condition: service_healthy }
-    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources: { limits: { memory: 384m, cpus: "0.5" } }
 
   frontend:
-    build: { context: ., dockerfile: frontend/Dockerfile }
+    <<: *common
+    image: ${DOCKERHUB_USER}/urban-mobility-frontend:${IMAGE_TAG}
     environment:
       API_URL: http://backend:8000
-    ports: ["8501:8501"]
-    depends_on: [backend]
-    restart: unless-stopped
+    ports: ["${DASHBOARD_PORT:-8501}:8501"]
+    networks: [frontend]
+    depends_on:
+      backend: { condition: service_healthy }
+    deploy:
+      resources: { limits: { memory: 768m, cpus: "1" } }
+
+networks:
+  backend:                            # bases de données + pipeline + API
+  frontend:                           # API + dashboard
 
 volumes:
   pgdata:

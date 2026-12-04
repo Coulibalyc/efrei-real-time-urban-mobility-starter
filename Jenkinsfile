@@ -1,7 +1,8 @@
 // Pipeline CI/CD — Real-Time Urban Mobility Intelligence
 // Credentials Jenkins attendus (aucune valeur secrète dans ce fichier) :
 //   dockerhub-creds : Username/Password (identifiant Docker Hub + access token)
-//   deploy-ssh      : SSH Username with private key (utilisateur "deploy" sur le serveur K3s)
+//   deploy-ssh      : SSH Username with private key (utilisateur "deploy" sur la VM de dev / K3s)
+//   prod-ssh        : SSH Username with private key (utilisateur "deploy" sur la VM de PROD)
 // Serveur SonarQube déclaré dans Jenkins sous le nom "sonarqube".
 pipeline {
     agent any
@@ -20,6 +21,7 @@ pipeline {
         DOCKERHUB_USER = 'tito2025'          // <-- à remplacer
         DEPLOY_HOST    = 'host.docker.internal'        // serveur K3s (ici la VM elle-même)
         DEPLOY_USER    = 'deploy'
+        PROD_HOST      = 'IP_PROD'                  // <-- IP de la VM de prod (multipass list)
         NAMESPACE      = 'mobility'
         IMAGE_PREFIX   = "${DOCKERHUB_USER}/urban-mobility"
     }
@@ -116,6 +118,7 @@ pipeline {
         }
 
         stage('Déploiement Kubernetes') {
+            when { expression { !env.GIT_BRANCH?.endsWith('main') } }   // dev -> K3s
             steps {
                 // On écrit le tag exact de l'image dans les manifests (traçabilité commit -> pod)
                 sh '''
@@ -140,6 +143,7 @@ pipeline {
         }
 
         stage('Vérification') {
+            when { expression { !env.GIT_BRANCH?.endsWith('main') } }   // dev -> K3s
             steps {
                 sshagent(credentials: ['deploy-ssh']) {
                     sh '''
@@ -150,6 +154,31 @@ pipeline {
                         $SSH "kubectl -n $NAMESPACE get pods,svc,pvc,ingress -o wide"
                         # test fonctionnel : l'API répond via l'Ingress
                         $SSH "curl -fsS http://localhost/api/health"
+                    '''
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // PRODUCTION : uniquement pour la branche main, avec docker compose
+        // ------------------------------------------------------------------
+        stage('Production (docker compose)') {
+            when { expression { env.GIT_BRANCH?.endsWith('main') } }
+            steps {
+                // La VM de prod ne contient QUE docker-compose.yml + .env : pas de code source.
+                sshagent(credentials: ['prod-ssh']) {
+                    sh '''
+                        SSH="ssh -o StrictHostKeyChecking=accept-new deploy@$PROD_HOST"
+                        scp -o StrictHostKeyChecking=accept-new docker-compose.yml deploy@$PROD_HOST:~/prod/docker-compose.yml
+                        # le .env (mot de passe) est déjà sur la VM de prod : on ne change que IMAGE_TAG
+                        $SSH "cd ~/prod && sed -i 's/^IMAGE_TAG=.*/IMAGE_TAG=$IMAGE_TAG/' .env \
+                              && docker compose pull && docker compose up -d && docker compose ps"
+                        # vérification : l'API de production répond
+                        for i in $(seq 1 30); do
+                          $SSH "curl -fsS http://localhost:8000/api/health" && exit 0
+                          sleep 10
+                        done
+                        echo "L'API de production ne répond pas" && exit 1
                     '''
                 }
             }
