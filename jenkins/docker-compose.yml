@@ -1,0 +1,32 @@
+# Outils CI : Jenkins + SonarQube, lancés DANS la VM.
+#   cd jenkins && docker compose up -d --build
+services:
+  jenkins:
+    build: .
+    container_name: jenkins
+    user: root                     # simplification TP : accès au socket Docker de la VM
+    ports: ["8080:8080"]
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # = la VM elle-même (cible SSH du déploiement)
+    restart: unless-stopped
+
+  sonarqube:
+    image: sonarqube:community
+    container_name: sonarqube
+    ports: ["9000:9000"]
+    environment:
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    volumes:
+      - sonar_data:/opt/sonarqube/data
+      - sonar_extensions:/opt/sonarqube/extensions
+      - sonar_logs:/opt/sonarqube/logs
+    restart: unless-stopped
+
+volumes:
+  jenkins_home:
+  sonar_data:
+  sonar_extensions:
+  sonar_logs:

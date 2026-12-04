@@ -1,5 +1,7 @@
 # EFREI – Real-Time Urban Mobility Intelligence
 
+> 📘 **Guide pas à pas du TP : [docs/GUIDE_TP.md](docs/GUIDE_TP.md)** — Documentation du projet : [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md)
+
 **Classe : DE2 | Matière : Intégration et déploiement continu | Projet individuel**
 
 Ce dépôt fournit un point de départ commun pour le projet *Real-Time Urban Mobility Intelligence*. Il contient deux clients Python permettant de vérifier l'accès aux sources de données publiques Dott GBFS et Open-Meteo, ainsi qu'un programme de démonstration.

@@ -1,0 +1,32 @@
+# Valeurs Helm pour kube-prometheus-stack, allégées pour une VM locale.
+#   helm install monitoring prometheus-community/kube-prometheus-stack \
+#     -n monitoring --create-namespace -f monitoring/values-kube-prometheus.yaml
+alertmanager:
+  enabled: false
+prometheus:
+  prometheusSpec:
+    retention: 3d
+    scrapeInterval: 30s
+    # découvrir les ServiceMonitor de tous les namespaces, sans label particulier
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    resources:
+      requests: { cpu: 100m, memory: 400Mi }
+      limits: { memory: 1Gi }
+grafana:
+  service:
+    type: NodePort
+    nodePort: 30300            # http://<IP_VM>:30300
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard  # charge les ConfigMaps portant ce label
+      searchNamespace: ALL
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { memory: 384Mi }
+# K3s n'expose pas ces composants comme un cluster kubeadm
+kubeEtcd: { enabled: false }
+kubeControllerManager: { enabled: false }
+kubeScheduler: { enabled: false }
+kubeProxy: { enabled: false }

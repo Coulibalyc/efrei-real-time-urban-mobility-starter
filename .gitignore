@@ -23,3 +23,8 @@ Thumbs.db
 *.log
 output/
 snapshots/
+
+# Rapports de tests / analyse
+coverage.xml
+test-results.xml
+.scannerwork/

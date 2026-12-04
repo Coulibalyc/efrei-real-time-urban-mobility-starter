@@ -1,0 +1,12 @@
+[run]
+source = starter, common, data_pipeline, backend, frontend
+# frontend/app.py = interface Streamlit (rendu graphique), testée manuellement.
+# starter/main.py = script de démonstration du starter kit (hors application).
+omit =
+    frontend/app.py
+    starter/main.py
+    tests/*
+
+[report]
+show_missing = true
+fail_under = 80
