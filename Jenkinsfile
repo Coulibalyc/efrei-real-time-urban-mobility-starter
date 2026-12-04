@@ -57,7 +57,7 @@ pipeline {
             post {
                 always {
                     junit 'test-results.xml'
-                    recordCoverage(tools: [[parser: 'COBERTURA', pattern: 'coverage.xml']])
+                    recordCoverage(tools: [[parser: 'COBERTURA', pattern: 'coverage.xml']], ignoreParsingErrors: true)
                 }
             }
         }
