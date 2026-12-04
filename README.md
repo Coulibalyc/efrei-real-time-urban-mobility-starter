@@ -183,3 +183,4 @@ La notion de « disponible » doit être définie et définie et documentée par
 ---
 
 **EFREI – Starter Kit pédagogique.** Le sujet détaillé, les critères d'acceptation, les livrables et le barème seront communiqués dans le cahier des charges du TP.
+
