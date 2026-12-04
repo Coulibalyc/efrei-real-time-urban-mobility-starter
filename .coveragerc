@@ -3,6 +3,7 @@ source = starter, common, data_pipeline, backend, frontend
 # frontend/app.py = interface Streamlit (rendu graphique), testée manuellement.
 # starter/main.py = script de démonstration du starter kit (hors application).
 omit =
+    */__init__.py
     frontend/app.py
     starter/main.py
     tests/*
