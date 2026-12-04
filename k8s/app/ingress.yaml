@@ -1,0 +1,16 @@
+# Exposition HTTP via Traefik (inclus dans K3s) sur le port 80 de la VM :
+#   http://<IP_VM>/           -> dashboard Streamlit
+#   http://<IP_VM>/api/...    -> API FastAPI      http://<IP_VM>/docs -> Swagger
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mobility
+  namespace: mobility
+spec:
+  rules:
+    - http:
+        paths:
+          - { path: /api, pathType: Prefix, backend: { service: { name: backend, port: { number: 8000 } } } }
+          - { path: /docs, pathType: Prefix, backend: { service: { name: backend, port: { number: 8000 } } } }
+          - { path: /openapi.json, pathType: Exact, backend: { service: { name: backend, port: { number: 8000 } } } }
+          - { path: /, pathType: Prefix, backend: { service: { name: frontend, port: { number: 8501 } } } }

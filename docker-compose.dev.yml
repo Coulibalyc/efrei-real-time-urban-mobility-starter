@@ -1,0 +1,63 @@
+# DÉVELOPPEMENT : construit les images depuis le code local.
+#   cp .env.example .env   puis   docker compose -f docker-compose.dev.yml up -d --build
+# La PRODUCTION utilise docker-compose.yml (images publiées sur Docker Hub).
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: mobility
+      POSTGRES_USER: mobility
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?définir POSTGRES_PASSWORD dans .env}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mobility"]
+      interval: 5s
+      retries: 20
+
+  cassandra:
+    image: cassandra:4.1
+    environment:
+      MAX_HEAP_SIZE: 512M
+      HEAP_NEWSIZE: 128M
+      CASSANDRA_DC: dc1
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+    volumes: [cassdata:/var/lib/cassandra]
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'describe keyspaces' >/dev/null"]
+      interval: 15s
+      retries: 20
+      start_period: 60s
+
+  pipeline:
+    build: { context: ., dockerfile: data_pipeline/Dockerfile }
+    environment:
+      DATABASE_URL: postgresql+psycopg://mobility:${POSTGRES_PASSWORD}@postgres:5432/mobility
+      CASSANDRA_HOSTS: cassandra
+      CASSANDRA_RF: "1"
+      CASSANDRA_CONSISTENCY: ONE
+      INGEST_INTERVAL_SECONDS: ${INGEST_INTERVAL_SECONDS:-120}
+    depends_on:
+      postgres: { condition: service_healthy }
+      cassandra: { condition: service_healthy }
+    restart: unless-stopped
+
+  backend:
+    build: { context: ., dockerfile: backend/Dockerfile }
+    environment:
+      DATABASE_URL: postgresql+psycopg://mobility:${POSTGRES_PASSWORD}@postgres:5432/mobility
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  frontend:
+    build: { context: ., dockerfile: frontend/Dockerfile }
+    environment:
+      API_URL: http://backend:8000
+    ports: ["8501:8501"]
+    depends_on: [backend]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  cassdata:

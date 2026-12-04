@@ -1,0 +1,77 @@
+# Cassandra : 3 nœuds (StatefulSet), 1 volume persistant par nœud.
+# Le service "headless" (clusterIP: None) donne un nom DNS stable à chaque pod :
+#   cassandra-0.cassandra, cassandra-1.cassandra, cassandra-2.cassandra
+apiVersion: v1
+kind: Service
+metadata:
+  name: cassandra
+  namespace: mobility
+  labels: { app: cassandra }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true    # les nœuds doivent se voir avant d'être "Ready"
+  selector: { app: cassandra }
+  ports:
+    - { name: cql, port: 9042 }
+    - { name: intra-node, port: 7000 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cassandra
+  namespace: mobility
+  labels: { app: cassandra }
+spec:
+  serviceName: cassandra
+  replicas: 3
+  podManagementPolicy: OrderedReady  # un nœud rejoint l'anneau à la fois (obligatoire)
+  selector: { matchLabels: { app: cassandra } }
+  template:
+    metadata: { labels: { app: cassandra } }
+    spec:
+      terminationGracePeriodSeconds: 60
+      affinity:
+        # Sur un vrai cluster multi-nœuds, on répartit les pods sur des machines différentes.
+        # "preferred" : sur une VM unique (K3s mono-nœud) les 3 pods restent planifiables.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector: { matchLabels: { app: cassandra } }
+      containers:
+        - name: cassandra
+          image: cassandra:4.1
+          ports:
+            - { name: cql, containerPort: 9042 }
+            - { name: intra-node, containerPort: 7000 }
+          env:
+            - { name: CASSANDRA_CLUSTER_NAME, value: mobility-cluster }
+            - { name: CASSANDRA_SEEDS, value: "cassandra-0.cassandra.mobility.svc.cluster.local" }
+            - { name: CASSANDRA_DC, value: dc1 }
+            - { name: CASSANDRA_RACK, value: rack1 }
+            - { name: CASSANDRA_ENDPOINT_SNITCH, value: GossipingPropertyFileSnitch }
+            - { name: MAX_HEAP_SIZE, value: 384M }
+            - { name: HEAP_NEWSIZE, value: 96M }
+          # Prêt = le port CQL écoute (ouvert seulement après avoir rejoint l'anneau)
+          readinessProbe:
+            tcpSocket: { port: cql }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: intra-node }
+            initialDelaySeconds: 180
+            periodSeconds: 30
+            failureThreshold: 5
+          lifecycle:
+            preStop:
+              exec: { command: ["/bin/sh", "-c", "nodetool drain"] }
+          resources:
+            requests: { cpu: 200m, memory: 768Mi }
+            limits: { cpu: "1", memory: 1Gi }
+          volumeMounts: [{ name: data, mountPath: /var/lib/cassandra }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 3Gi } }

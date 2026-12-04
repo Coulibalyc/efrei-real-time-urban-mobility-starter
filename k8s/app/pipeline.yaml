@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pipeline
+  namespace: mobility
+  labels: { app: pipeline }
+spec:
+  replicas: 1                       # une seule instance : pas de collectes en double
+  revisionHistoryLimit: 10
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: pipeline } }
+  template:
+    metadata: { labels: { app: pipeline } }
+    spec:
+      restartPolicy: Always
+      containers:
+        - name: pipeline
+          image: tito2025/urban-mobility-pipeline:latest
+          ports: [{ name: metrics, containerPort: 8001 }]
+          envFrom: [{ configMapRef: { name: mobility-config } }]
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: mobility-secrets, key: DATABASE_URL } }
+          # /metrics n'est servi qu'une fois Cassandra et PostgreSQL joignables
+          readinessProbe:
+            httpGet: { path: /metrics, port: metrics }
+            periodSeconds: 15
+          livenessProbe:
+            tcpSocket: { port: metrics }
+            initialDelaySeconds: 400   # le démarrage peut attendre Cassandra (5 min max)
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 50m, memory: 192Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pipeline
+  namespace: mobility
+  labels: { app: pipeline }
+spec:
+  selector: { app: pipeline }
+  ports: [{ name: metrics, port: 8001, targetPort: metrics }]
