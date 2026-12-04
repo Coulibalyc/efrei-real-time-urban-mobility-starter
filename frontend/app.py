@@ -74,7 +74,7 @@ def render() -> None:
 
     # ------------------------------------------------------------ carte
     st.subheader(f"Carte des véhicules ({len(vehicles)} affichés)")
-    fmap = folium.Map(location=[48.8566, 2.3522], zoom_start=12, tiles="cartodbpositron")
+    fmap = folium.Map(location=[48.8566, 2.3522], zoom_start=12, tiles="OpenStreetMap")  # tuiles OSM : sans clé API
     for v in vehicles:
         folium.CircleMarker(
             [v["lat"], v["lon"]], radius=4, weight=0, fill=True, fill_opacity=0.8,
