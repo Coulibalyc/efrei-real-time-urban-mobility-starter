@@ -1,190 +1,108 @@
-# Olist Data Platform – M1 Data Engineering
+# Real-Time Urban Mobility Intelligence
 
-## Problematique business
+Projet individuel du module Intégration continue et déploiement continu, EFREI Master 2 Data Engineering (DE2).
 
-Analyse de la performance e-commerce **Olist** (Bresil) :
-- Quels vendeurs generent le plus de revenus ?
-- Comment evolue le chiffre d'affaires mensuel ?
-- Quel est l'impact des delais de livraison sur la satisfaction client ?
+La plateforme collecte l'état des véhicules Dott à Paris (flux GBFS) et la météo (Open-Meteo), nettoie les données, les stocke dans PostgreSQL et Cassandra, les expose avec une API FastAPI et les affiche dans un tableau de bord Streamlit. Toute la livraison est automatisée avec Jenkins, SonarQube, Docker Hub, Kubernetes (K3s) et Docker Compose.
 
-## Donnees (3 sources)
+## Documentation
 
-| # | Dataset | Format | Traitement | Lignes |
-|---|---------|--------|------------|--------|
-| 1 | olist_order_items_dataset.csv | CSV | feeder.py | ~112 000 |
-| 2 | olist_order_reviews_dataset.csv | CSV | feeder.py | ~104 000 |
-| 3 | olist_orders_dataset.csv | CSV → SQLite | csv_to_sql.py | ~99 000 |
-| | **Total** | | | **~315 000 lignes** |
+| Document | Contenu |
+|---|---|
+| [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md) | Documentation technique complète du projet |
+| [docs/GUIDE_TP.md](docs/GUIDE_TP.md) | Installation pas à pas de l'environnement de développement |
+| [docs/PRODUCTION.md](docs/PRODUCTION.md) | Mise en production sur la VM dédiée avec Docker Compose |
 
-## Architecture Medallion
+## Architecture
 
+Le projet tourne sur deux machines virtuelles Ubuntu 24.04 créées avec Multipass sur un Mac Apple Silicon.
+
+| VM | Adresse | Contenu |
+|---|---|---|
+| tp-cicd (dev) | 192.168.252.2 | Code source, Jenkins, SonarQube, cluster K3s (application, Cassandra 3 nœuds, Prometheus, Grafana) |
+| tp-cicd-prod (prod) | 192.168.252.3 | Docker, `docker-compose.yml` et `.env` uniquement |
+
+Docker Hub fait le lien entre les deux : Jenkins publie les images depuis la VM de dev et la VM de prod les télécharge.
+
+Fonctionnement de la chaîne :
+
+1. Un `git push` sur `dev` déclenche le job Jenkins `urban-mobility` (vérification du dépôt toutes les 2 minutes).
+2. Jenkins lance les tests et la couverture, l'analyse SonarQube et la Quality Gate.
+3. Si tout est validé, Jenkins construit les images, les publie sur Docker Hub avec le tag `<build>-<commit>` et les déploie sur K3s.
+4. Un `git push` sur `main` déclenche le job `urban-mobility-prod`, qui refait les mêmes contrôles puis met à jour la production avec `docker compose pull` et `docker compose up -d` sur la VM de prod.
+
+## Résultats
+
+| Élément | Résultat |
+|---|---|
+| Tests | 57 tests pytest réussis |
+| Couverture | environ 96 % (seuil 80 %) |
+| Quality Gate SonarQube | Passed |
+| Images Docker Hub | `tito2025/urban-mobility-backend`, `-pipeline`, `-frontend` |
+| Version en production | tag `8-2e46199` |
+| Kubernetes | 8 pods Running dont 3 nœuds Cassandra, 4 volumes persistants Bound |
+
+## Structure du dépôt
+
+```text
+common/          configuration et schéma PostgreSQL partagés
+starter/api/     clients Dott GBFS et Open-Meteo
+data_pipeline/   ETL : nettoyage, chargement PostgreSQL et Cassandra
+backend/         API FastAPI
+frontend/        tableau de bord Streamlit
+tests/           tests pytest
+jenkins/         image Jenkins et lancement de Jenkins et SonarQube
+k8s/             manifests Kubernetes (application et Cassandra)
+monitoring/      Prometheus et Grafana
+scripts/         scénarios de test Cassandra
+Jenkinsfile                 pipeline CI/CD
+docker-compose.yml          production (images Docker Hub)
+docker-compose.dev.yml      développement (construction locale)
+sonar-project.properties    configuration SonarQube
 ```
-3 CSV (source)
-     │
-     ▼  csv_to_sql.py  → orders.db (SQLite)
-     ▼  feeder.py      → HDFS /raw/olist/ (Parquet partitionne year/month/day)
-     ▼  processor.py   → HDFS /silver/olist/ (jointure + validation + window functions)
-     ▼  datamart.py    → PostgreSQL (4 datamarts)
-     ▼
-API FastAPI (JWT) + Dashboard Streamlit
-```
 
-## Structure du projet
+## Lancement rapide
 
-```
-olist-data-platform/
-├── docker-compose.yml
-├── hadoop.env
-├── hadoop-hive.env
-├── source/                    ← Deposer les CSV ici
-├── pipeline/
-│   ├── csv_to_sql.py          ← Etape 0 : CSV orders → SQLite
-│   ├── feeder.py              ← Etape 1 : 2 CSV → HDFS /raw
-│   ├── processor.py           ← Etape 2 : RAW + SQLite → /silver
-│   ├── datamart.py            ← Etape 3 : Silver → PostgreSQL
-│   ├── run.sh
-│   ├── logs/
-│   └── jars/
-├── api/
-│   ├── main.py
-│   ├── requirements.txt
-│   └── Dockerfile
-├── dashboard/
-│   ├── app.py
-│   ├── requirements.txt
-│   └── Dockerfile
-└── sql/
-    └── init.sql
-```
-
-## Setup
-
-### 1. Prerequis
-- Docker Desktop (16 Go RAM recommandes)
-- Python 3 (sur le Mac pour csv_to_sql.py)
-
-### 2. Cloner et preparer
+Tests en local :
 
 ```bash
-git clone https://github.com/TON_USERNAME/olist-data-platform.git
-cd olist-data-platform
-
-mkdir -p source pipeline/logs pipeline/jars
-
-# Copier les CSV Olist dans source/
-cp /chemin/vers/*.csv source/
-
-# Telecharger les drivers JDBC
-curl -L https://jdbc.postgresql.org/download/postgresql-42.7.3.jar -o pipeline/jars/postgresql-42.7.3.jar
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest --cov
 ```
 
-### 3. Lancer l'infrastructure
+Application en développement :
 
 ```bash
+cp .env.example .env        # renseigner POSTGRES_PASSWORD
+docker compose -f docker-compose.dev.yml up -d --build
+```
+
+Production (sur la VM de prod, dans `/home/deploy/prod`) :
+
+```bash
+docker compose pull
 docker compose up -d
 ```
 
-### 4. Executer le pipeline
+## Accès
 
-```bash
-# Etape 0 : Transformer orders CSV en SQLite (sur le Mac)
-python3 pipeline/csv_to_sql.py \
-  --input source/olist_orders_dataset.csv \
-  --output source/orders.db
+| Service | Adresse |
+|---|---|
+| Tableau de bord (prod) | http://192.168.252.3:8501 |
+| API (prod) | http://192.168.252.3:8000/docs |
+| Tableau de bord (K3s) | http://192.168.252.2/ |
+| Jenkins | http://192.168.252.2:8080 |
+| SonarQube | http://192.168.252.2:9000 |
+| Grafana | http://192.168.252.2:30300 |
 
-# Etape 1 : Feeder (CSV → HDFS raw)
-docker exec -it spark-master /spark/bin/spark-submit \
-  --master spark://spark-master:7077 \
-  --num-executors 2 --executor-cores 2 --executor-memory 1g \
-  /opt/pipeline/feeder.py
+Les interfaces web s'ouvrent avec Safari, car Chrome passe par un proxy qui bloque les adresses des VM sur ce poste.
 
-# Etape 2 : Processor (RAW → Silver)
-docker exec -it spark-master /spark/bin/spark-submit \
-  --master spark://spark-master:7077 \
-  --num-executors 2 --executor-cores 2 --executor-memory 1g \
-  /opt/pipeline/processor.py
+## Sources de données
 
-# Etape 3 : Datamart (Silver → PostgreSQL)
-docker exec -it spark-master /spark/bin/spark-submit \
-  --master spark://spark-master:7077 \
-  --num-executors 2 --executor-cores 2 --executor-memory 1g \
-  --jars /opt/pipeline/jars/postgresql-42.7.3.jar \
-  /opt/pipeline/datamart.py \
-  --input_path hdfs://namenode:9000/data/silver/olist \
-  --jdbc_url jdbc:postgresql://postgres:5432/olist_dw \
-  --jdbc_user olist --jdbc_pass olist123 \
-  --year $(date +%Y) --month $(date +%-m) --day $(date +%-d)
-```
+- Dott GBFS : https://gbfs.api.ridedott.com/public/v2/paris/gbfs.json
+- Open-Meteo : https://api.open-meteo.com/v1/forecast
 
-## Interfaces
+## Sécurité
 
-| Service | URL |
-|---------|-----|
-| HDFS NameNode | http://localhost:9870 |
-| Spark Master | http://localhost:8080 |
-| YARN Resource Manager | http://localhost:8088 |
-| API Swagger | http://localhost:8000/docs |
-| Dashboard Streamlit | http://localhost:8501 |
-
-## API (FastAPI + JWT)
-
-```bash
-# Obtenir un token
-curl -X POST http://localhost:8000/token \
-  -d "username=admin&password=secret"
-
-# Interroger un datamart
-curl -H "Authorization: Bearer TON_TOKEN" \
-  "http://localhost:8000/datamarts/seller-performance?page=1&page_size=20"
-```
-
-## Choix techniques
-
-### Partitionnement
-Partitionnement par `year/month/day` sur raw et silver pour le **partition pruning** et l'idempotence des traitements quotidiens.
-
-### Configuration Spark
-- `--num-executors 2` : 2 workers disponibles dans Docker
-- `--executor-cores 2` : correspond a SPARK_WORKER_CORES=2
-- `--executor-memory 1g` : laisse de la marge au systeme (workers configures a 2g)
-- `spark.sql.shuffle.partitions=4` : adapte au volume de 315k lignes
-
-### Datamarts
-4 tables PostgreSQL couvrant les axes business :
-- `dm_order_status_performance` : performance par statut
-- `dm_seller_performance` : classement des vendeurs
-- `dm_monthly_revenue` : evolution mensuelle
-- `dm_review_distribution` : satisfaction clients
-
-### Pagination API
-LIMIT/OFFSET PostgreSQL, page_size par defaut 20, maximum 100.
-
-## Regles de validation (processor.py)
-
-| # | Source | Regle |
-|---|--------|-------|
-| R1 | items | order_id non null |
-| R2 | items | price > 0 |
-| R3 | items | freight_value >= 0 |
-| R4 | reviews | review_score entre 1 et 5 |
-| R5 | orders | order_status non null |
-
-## Resultats
-
-- **Revenu total** : R$ 15,915,872
-- **Commandes traitees** : 113,314
-- **Vendeurs analyses** : 3,095
-- **Periode** : Oct 2016 – Aug 2018
-
-## Bareme couvert
-
-- Ingestion raw (2 pts) : feeder.py avec partitionnement year/month/day
-- Traitement silver (4 pts) : 5 regles de validation, jointure 3 sources, 2 window functions
-- Logs (1 pt) : feeder.txt, processor.txt, datamart.txt
-- Problematique business (1 pt) : performance e-commerce Olist
-- Analyse business (1.5 pts) : 4 axes d'analyse
-- Datamarts (4 pts) : 4 tables PostgreSQL via JDBC
-- API (2 pts) : FastAPI, JWT, pagination
-- Visualisation (1.5 pts) : Streamlit, 4 graphiques Plotly
-- Architecture modulaire (1 pt) : 4 scripts paramétrables
-- Video (2 pts) : demonstration complete du pipeline
+Aucun mot de passe, token ou clé n'est présent dans le dépôt. Les fichiers `.env` sont ignorés par Git, les jetons sont stockés dans les credentials Jenkins et le Secret Kubernetes est créé directement sur le serveur.
