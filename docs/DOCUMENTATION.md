@@ -1,153 +1,222 @@
-# Documentation — Real-Time Urban Mobility Intelligence
-
-> Document de rendu. Les sections marquées **[À COMPLÉTER]** contiennent tes propres résultats.
+# Documentation technique : Real-Time Urban Mobility Intelligence
 
 ## 1. Présentation et architecture
 
-Plateforme qui collecte l'état des véhicules Dott à Paris (GBFS) et la météo (Open-Meteo), les nettoie, les stocke (PostgreSQL + Cassandra), les expose via une API FastAPI et les affiche dans un dashboard Streamlit. Le cycle de livraison est automatisé par Jenkins jusqu'à un cluster K3s.
+La plateforme collecte l'état des véhicules Dott à Paris (GBFS) et la météo (Open-Meteo), les nettoie, les stocke dans PostgreSQL et Cassandra, les expose avec une API FastAPI et les affiche dans un tableau de bord Streamlit. Le cycle de livraison est automatisé par Jenkins, du commit Git jusqu'au déploiement.
 
-Flux de données :
-`Dott GBFS + Open-Meteo → pipeline ETL (Pandas) → PostgreSQL (état courant + KPI) / Cassandra (historique) → API FastAPI → Dashboard Streamlit`
+### Infrastructure
 
-Flux de livraison :
-`git push (dev) → Jenkins (poll SCM) → pytest + couverture → SonarQube + Quality Gate → docker build → Docker Hub → SSH + kubectl apply (K3s) → rollout status + health check`
+Deux machines virtuelles Ubuntu 24.04 arm64 sont créées avec Multipass sur un Mac Apple Silicon.
 
-Infrastructure : VM Ubuntu 24.04 arm64 (Multipass, Mac Apple Silicon) jouant le rôle du serveur distant : Docker (Jenkins, SonarQube) + K3s (application, Cassandra, monitoring).
+| VM | Adresse | Ressources | Contenu |
+|---|---|---|---|
+| tp-cicd (dev) | 192.168.252.2 | 4 CPU, 8 Go, 60 Go | Code source, Jenkins et SonarQube dans Docker, cluster K3s avec l'application, Cassandra 3 nœuds, Prometheus et Grafana |
+| tp-cicd-prod (prod) | 192.168.252.3 | 2 CPU, 4 Go, 20 Go | Docker, `docker-compose.yml` et `.env` uniquement, sans code source |
+
+Docker Hub relie les deux environnements : Jenkins publie les images depuis la VM de dev et la VM de prod les télécharge.
+
+### Flux de données
+
+Le pipeline ETL interroge Dott et Open-Meteo, nettoie les données avec Pandas, écrit l'état courant et les indicateurs dans PostgreSQL et l'historique détaillé dans Cassandra. L'API FastAPI lit PostgreSQL et le tableau de bord Streamlit n'utilise que l'API.
+
+### Flux de livraison
+
+| Branche | Job Jenkins | Contrôles | Déploiement |
+|---|---|---|---|
+| dev | urban-mobility | tests, couverture, SonarQube, Quality Gate | images publiées sur Docker Hub puis `kubectl apply` sur K3s via SSH |
+| main | urban-mobility-prod | mêmes contrôles | images publiées sur Docker Hub puis `docker compose pull` et `up -d` sur la VM de prod via SSH |
+
+Les deux jobs vérifient le dépôt toutes les 2 minutes (`pollSCM`). Un `git push` suffit à lancer toute la chaîne.
 
 ## 2. Choix technologiques et organisation du dépôt
 
 | Choix | Raison |
 |---|---|
-| Streamlit (option A) | même langage que l'ETL et l'API, carte Folium + graphiques Plotly |
-| SQLAlchemy Core | un seul schéma partagé pipeline/API, tests sur SQLite en mémoire |
+| Streamlit (option A du sujet) | Même langage que l'ETL et l'API, carte Folium et graphiques Plotly |
+| SQLAlchemy Core | Un seul schéma partagé entre le pipeline et l'API, tests possibles sur SQLite en mémoire |
 | K3s | Kubernetes complet et léger, stockage `local-path` et Ingress Traefik intégrés |
-| kube-prometheus-stack | Prometheus, Grafana, kube-state-metrics en une installation Helm |
-| Tag d'image `BUILD-COMMIT` | chaque image est reliée à un build Jenkins et à un commit Git |
+| kube-prometheus-stack | Prometheus, Grafana et kube-state-metrics en une seule installation Helm |
+| Docker Compose en production | Exigence du sujet : la VM de prod ne contient que le fichier compose |
+| Tag d'image `<build>-<commit>` | Chaque image est reliée à un build Jenkins et à un commit Git |
 
-```
-common/          config (variables d'environnement) + schéma PostgreSQL
-starter/api/     clients Dott GBFS et Open-Meteo (fournis, gestion d'erreurs)
-data_pipeline/   transform.py (règles ETL), load_postgres.py, load_cassandra.py, run.py
-backend/app/     main.py (routes), queries.py (SQL), metrics.py (Prometheus)
-frontend/        app.py (Streamlit), api_client.py (appels API, testé)
-tests/           tests pytest
-k8s/             manifests (app/, cassandra/), secret.example.yaml (modèle sans valeur)
-monitoring/      valeurs Helm, ServiceMonitors, dashboard Grafana
-jenkins/         image Jenkins + compose Jenkins/SonarQube
-scripts/         scénarios Cassandra
-```
+| Dossier ou fichier | Contenu |
+|---|---|
+| `common/` | Configuration par variables d'environnement et schéma PostgreSQL |
+| `starter/api/` | Clients Dott GBFS et Open-Meteo |
+| `data_pipeline/` | `transform.py` (règles ETL), `load_postgres.py`, `load_cassandra.py`, `run.py` |
+| `backend/app/` | `main.py` (routes), `queries.py` (SQL), `metrics.py` (Prometheus) |
+| `frontend/` | `app.py` (Streamlit) et `api_client.py` (appels à l'API) |
+| `tests/` | Tests pytest |
+| `k8s/` | Manifests de l'application et de Cassandra, modèle de Secret sans valeur |
+| `monitoring/` | Valeurs Helm, ServiceMonitors et tableau de bord Grafana |
+| `jenkins/` | Image Jenkins et lancement de Jenkins et SonarQube |
+| `scripts/` | Scénarios de test Cassandra |
+| `docker-compose.yml` | Production à partir des images Docker Hub |
+| `docker-compose.dev.yml` | Développement avec construction locale des images |
 
 ## 3. Données et ETL
 
-- Collecte toutes les `INGEST_INTERVAL_SECONDS` (300 s sur K3s) ; une erreur ponctuelle est loguée et la boucle continue.
-- Panne Dott → la collecte échoue (pas de données partielles). Panne météo → snapshot enregistré sans météo.
-- Nettoyage : id obligatoire, coordonnées numériques dans une zone autour de Paris (lat 48,6–49,1 ; lon 1,9–2,8), doublons supprimés (dernière remontée gardée), booléens normalisés, `last_reported` (POSIX) → date UTC.
-- Unités : batterie `current_fuel_percent` 0–1 → 0–100 % (une valeur déjà entre 1 et 100 est gardée, sinon nulle) ; autonomie `current_range_meters` / 1000 → km.
-- **Disponibilité (règle simplifiée)** : `disponible = non désactivé ET non réservé`. Ce n'est pas une garantie de disponibilité commerciale.
-- Niveaux batterie : < 20 % critique (rouge), 20–40 % faible (orange), ≥ 40 % correct (vert).
+La collecte a lieu toutes les 300 secondes. Si l'API Dott ne répond pas, la collecte est abandonnée pour ne pas enregistrer de données partielles. Si seule la météo est indisponible, le snapshot est enregistré sans météo. Dans les deux cas l'erreur est écrite dans les logs et la boucle continue.
+
+Règles de nettoyage :
+
+- identifiant obligatoire et coordonnées numériques dans une zone autour de Paris (latitude 48,6 à 49,1, longitude 1,9 à 2,8) ;
+- doublons supprimés en gardant la remontée la plus récente de chaque véhicule ;
+- batterie `current_fuel_percent` convertie de 0-1 en pourcentage, valeur incohérente remplacée par une valeur vide ;
+- autonomie `current_range_meters` divisée par 1000 pour obtenir des kilomètres ;
+- `last_reported` (timestamp POSIX) converti en date UTC.
+
+Un véhicule est considéré disponible s'il n'est ni désactivé ni réservé. C'est une règle simplifiée et non une garantie de disponibilité commerciale. Les niveaux de batterie sont : critique sous 20 % (rouge), faible de 20 à 40 % (orange), correct à partir de 40 % (vert).
 
 ### Stockage
-| Base | Contenu | Alimentation |
-|---|---|---|
-| PostgreSQL `vehicles_current` | dernier état de chaque véhicule | remplacé à chaque collecte (transaction unique) |
-| PostgreSQL `snapshot_kpis` | KPI agrégés par collecte | 1 ligne ajoutée par collecte → courbes d'évolution |
-| PostgreSQL `weather_current` | dernière météo | remplacée à chaque collecte |
-| Cassandra `vehicle_snapshots` | historique détaillé de chaque véhicule | 1 ligne par véhicule et par collecte |
 
-Cassandra : `PRIMARY KEY ((bike_id, day), snapshot_ts)` + `CLUSTERING ORDER BY (snapshot_ts DESC)`. La clé de partition (véhicule, jour) borne la taille des partitions ; le clustering trie l'historique du plus récent au plus ancien. La synchronisation PostgreSQL/Cassandra est faite par le pipeline (pas de réplication native entre les deux).
+| Table | Contenu | Alimentation |
+|---|---|---|
+| PostgreSQL `vehicles_current` | Dernier état de chaque véhicule | Remplacée à chaque collecte dans une seule transaction |
+| PostgreSQL `snapshot_kpis` | Indicateurs agrégés par collecte | Une ligne ajoutée par collecte, utilisée pour les courbes d'évolution |
+| PostgreSQL `weather_current` | Dernière météo | Remplacée à chaque collecte |
+| Cassandra `vehicle_snapshots` | Historique détaillé de chaque véhicule | Une ligne par véhicule et par collecte |
+
+Dans Cassandra, la clé primaire est `((bike_id, day), snapshot_ts)` avec `CLUSTERING ORDER BY (snapshot_ts DESC)`. La partition (véhicule, jour) limite la taille des partitions et le clustering trie l'historique du plus récent au plus ancien. La synchronisation entre PostgreSQL et Cassandra est faite par le pipeline, il n'y a pas de réplication native entre les deux bases.
 
 ## 4. API
 
-Swagger : `http://IP_VM/docs`. Filtres communs : `min_battery`, `max_battery` (exclu), `min_range_km`, `max_range_km`, `available`, `vehicle_type`, `battery_level`.
+La documentation Swagger est disponible sur `/docs`. Les routes de données acceptent les filtres `min_battery`, `max_battery` (borne exclue), `min_range_km`, `max_range_km`, `available`, `vehicle_type` et `battery_level`.
 
 | Endpoint | Rôle |
 |---|---|
-| `GET /api/health` | santé (200, ou 503 si PostgreSQL injoignable) |
-| `GET /api/vehicles` | véhicules filtrés (`limit`) |
-| `GET /api/kpis` | 7 KPI + date de dernière ingestion |
-| `GET /api/stats/battery-distribution`, `/range-distribution`, `/status` | données des graphiques |
-| `GET /api/history?hours=24` | évolution batterie moyenne / véhicules critiques |
-| `GET /api/vehicle-types`, `GET /api/weather` | référentiel types, météo |
-| `GET /metrics` | métriques Prometheus |
+| `GET /api/health` | Santé de l'API : 200, ou 503 si PostgreSQL ne répond pas |
+| `GET /api/vehicles` | Véhicules filtrés (`limit`) |
+| `GET /api/kpis` | Indicateurs et date de dernière ingestion |
+| `GET /api/stats/battery-distribution`, `/range-distribution`, `/status` | Données des graphiques |
+| `GET /api/history?hours=24` | Évolution de la batterie moyenne et des véhicules critiques |
+| `GET /api/vehicle-types`, `GET /api/weather` | Types de véhicules et météo |
+| `GET /metrics` | Métriques Prometheus |
 
-Exemple, cas d'usage du sujet : `GET /api/vehicles?max_battery=20`.
+Le cas d'usage du sujet, afficher les véhicules dont la batterie est inférieure à 20 %, correspond à `GET /api/vehicles?max_battery=20`.
 
 ## 5. Tests, couverture et Quality Gate
 
-- Commande : `pytest --cov --cov-report=xml:coverage.xml --junitxml=test-results.xml` (`.coveragerc` : `fail_under = 80`).
-- Résultat : **[À COMPLÉTER : nombre de tests, % couverture SonarQube]**
-- Périmètre exclu de la couverture : `frontend/app.py` (rendu de l'interface Streamlit, vérifié manuellement ; la logique est dans `frontend/api_client.py`, testée) et `starter/main.py` (script de démonstration du starter kit). `load_cassandra.connect()` et `run.main()` sont marqués `pragma: no cover` (connexion réelle à un cluster).
-- Quality Gate `TP-CICD` (Overall Code) : Coverage < 80 → échec ; Duplicated Lines > 3 % → échec ; Reliability / Security rating pire que A → échec. Jenkins : `waitForQualityGate abortPipeline: true`.
+- Commande : `pytest --cov --cov-report=xml:coverage.xml --junitxml=test-results.xml`.
+- Résultat : 57 tests réussis, couverture d'environ 96 %. Le fichier `.coveragerc` fixe `fail_under = 80`, l'étape Tests de Jenkins échoue donc sous ce seuil.
+- Périmètre exclu de la couverture : `frontend/app.py` (rendu de l'interface Streamlit vérifié manuellement, la logique testable est dans `frontend/api_client.py`), `starter/main.py` (script de démonstration du starter kit) et les fichiers `__init__.py` vides. `load_cassandra.connect()` et `run.main()` sont marqués `pragma: no cover` car ils demandent un vrai cluster.
+- Quality Gate `TP-CICD`, définie par défaut dans SonarQube : échec si la couverture est inférieure à 80 %, si les lignes dupliquées dépassent 3 %, s'il y a de nouvelles issues ou si les security hotspots ne sont pas tous revus. Jenkins attend le verdict avec `waitForQualityGate abortPipeline: true`.
+- Résultat : Quality Gate Passed.
 
 ## 6. Pipeline Jenkins et credentials
 
-Étapes : Checkout → Préparation → Tests → Analyse SonarQube → Quality Gate → Build Docker → Publication Docker Hub → Déploiement Kubernetes → Vérification.
+Étapes : Checkout, Préparation, Tests, Analyse SonarQube, Quality Gate, Build Docker, Publication Docker Hub, puis Déploiement Kubernetes et Vérification sur `dev`, ou Production (docker compose) sur `main`.
 
-| ID credential Jenkins | Type | Usage |
+| Credential Jenkins | Type | Usage |
 |---|---|---|
-| `sonar-token` | Secret text | jeton d'analyse SonarQube |
-| `dockerhub-creds` | Username/password | identifiant + access token Docker Hub |
-| `deploy-ssh` | SSH private key | utilisateur `deploy` sur la VM de dev (K3s) |
-| `prod-ssh` | SSH private key | utilisateur `deploy` sur la VM de prod (Docker Compose) |
+| `sonar-token` | Secret text | Jeton d'analyse SonarQube |
+| `dockerhub-creds` | Username with password | Compte `tito2025` et access token Docker Hub |
+| `deploy-ssh` | SSH private key | Utilisateur `deploy` de la VM de dev (K3s) |
+| `prod-ssh` | SSH private key | Utilisateur `deploy` de la VM de prod (Docker Compose) |
 
-Aucune valeur secrète n'est dans le dépôt. Le Secret Kubernetes `mobility-secrets` est créé à la main (`k8s/secret.example.yaml` = modèle sans valeur).
+Aucune valeur secrète n'est présente dans le dépôt. Le Secret Kubernetes `mobility-secrets` est créé à la main sur le serveur, `k8s/secret.example.yaml` n'est qu'un modèle sans valeur.
 
 ## 7. Images Docker
 
 | Image | Lien |
 |---|---|
-| backend | **[À COMPLÉTER : https://hub.docker.com/r/<user>/urban-mobility-backend]** |
-| pipeline | **[À COMPLÉTER]** |
-| frontend | **[À COMPLÉTER]** |
+| backend | https://hub.docker.com/r/tito2025/urban-mobility-backend |
+| pipeline | https://hub.docker.com/r/tito2025/urban-mobility-pipeline |
+| frontend | https://hub.docker.com/r/tito2025/urban-mobility-frontend |
 
-Images `python:3.12-slim`, dépendances installées avant la copie du code (cache), utilisateur non-root, `.dockerignore` (pas de tests, `.env`, `.git`). Tags : `<build>-<commit>` et `latest`. Vérifier une image sur un autre environnement : `docker run --rm -p 8000:8000 -e DATABASE_URL=... <user>/urban-mobility-backend:<tag>`.
+Les images sont basées sur `python:3.12-slim`. Les dépendances sont installées avant la copie du code pour profiter du cache, le conteneur tourne avec un utilisateur non root et le `.dockerignore` exclut les tests, `.env` et `.git`. Chaque image a deux tags : `<build>-<commit>` et `latest`. La version en production est `8-2e46199`.
 
-## 8. Déploiement Kubernetes
+## 8. Déploiement Kubernetes (VM de dev)
 
-- Namespace `mobility` ; Deployments `backend` (2 réplicas), `frontend`, `pipeline` ; StatefulSets `postgres` (1) et `cassandra` (3) avec volumes persistants ; Ingress Traefik.
-- Accès : dashboard `http://IP_VM/`, API `http://IP_VM/api/...`, Grafana `http://IP_VM:30300`.
-- Vérification : `kubectl -n mobility get pods,svc,pvc,endpoints,ingress`.
-- Mise à jour : automatique par Jenkins (rolling update, `maxUnavailable: 0` sur l'API).
-- Rollback : `kubectl -n mobility rollout history deployment/backend` puis `kubectl -n mobility rollout undo deployment/backend [--to-revision=N]`.
+- Namespace `mobility`.
+- Deployments `backend` (2 réplicas), `frontend` et `pipeline`.
+- StatefulSets `postgres` (1 réplica) et `cassandra` (3 réplicas), chacun avec un volume persistant `local-path`.
+- Ingress Traefik : `/` vers le tableau de bord, `/api` et `/docs` vers l'API.
+- Probes readiness et liveness, demandes et limites CPU et mémoire, `restartPolicy: Always`.
 
-## 8 bis. Production (Docker Compose)
+État vérifié avec `kubectl -n mobility get pods,svc,pvc` : 8 pods Running (2 backend, 3 Cassandra, frontend, pipeline, postgres), 5 services et 4 volumes persistants Bound (3 Cassandra de 3 Go et PostgreSQL de 2 Go).
 
-Deux VM Multipass : `tp-cicd` (dev : Jenkins, SonarQube, K3s) et `tp-cicd-prod` (prod : uniquement Docker, `docker-compose.yml` et `.env`). `docker-compose.yml` lance en production les images publiées sur Docker Hub (`tito2025/urban-mobility-*:<build>-<commit>`), sans build local : healthchecks, `restart: always`, réseaux séparés (bases non exposées), limites de ressources, rotation des logs, secrets dans `~/prod/.env` sur la VM de prod. Branche `dev` → K3s (recette) ; branche `main` → production : le job Jenkins `urban-mobility-prod` se connecte en SSH (credential `prod-ssh`) à la VM de prod et lance `docker compose pull && up -d`. Procédure, mise à jour et rollback : `docs/PRODUCTION.md`.
+Accès : tableau de bord `http://192.168.252.2/`, API `http://192.168.252.2/api/...`, Grafana `http://192.168.252.2:30300`.
 
-## 9. Cassandra : réplication et cohérence
+Mise à jour : automatique par Jenkins, avec un rolling update (`maxUnavailable: 0` sur l'API). Chaque déploiement est annoté avec le numéro du build.
 
-- StatefulSet 3 réplicas, service headless `cassandra`, 1 PVC par pod, `GossipingPropertyFileSnitch`, DC `dc1`.
+Retour arrière : `kubectl -n mobility rollout history deployment/backend` puis `kubectl -n mobility rollout undo deployment/backend`, ou `--to-revision=N`. Le retour arrière nécessite au moins deux révisions : avec un seul déploiement, Kubernetes répond qu'il n'existe pas d'historique.
+
+## 9. Production avec Docker Compose (VM de prod)
+
+La VM `tp-cicd-prod` contient uniquement `/home/deploy/prod/docker-compose.yml` et `/home/deploy/prod/.env`. Aucune image n'y est construite : le fichier compose lance les images validées par Jenkins et publiées sur Docker Hub, avec le tag écrit dans `.env`.
+
+Caractéristiques du fichier `docker-compose.yml` :
+
+- images `tito2025/urban-mobility-*:${IMAGE_TAG}` sans section `build` ;
+- `restart: always` sur tous les services ;
+- healthchecks sur PostgreSQL, Cassandra et l'API, et `depends_on` avec `condition: service_healthy` ;
+- deux réseaux : `backend` (bases, pipeline, API) et `frontend` (API, tableau de bord), sans port publié pour les bases ;
+- limites de mémoire et de CPU par service, rotation des logs ;
+- volumes nommés pour les données ;
+- mot de passe uniquement dans `.env` (droits 600, propriétaire `deploy`).
+
+Accès : tableau de bord `http://192.168.252.3:8501`, API `http://192.168.252.3:8000/docs`.
+
+Déploiement automatique : le job `urban-mobility-prod` copie `docker-compose.yml` sur la VM de prod, écrit le nouveau tag dans `.env`, lance `docker compose pull` puis `docker compose up -d` et vérifie `/api/health`.
+
+Retour arrière : remettre l'ancien `IMAGE_TAG` dans `.env` puis lancer `docker compose up -d`.
+
+En production, Cassandra n'a qu'un nœud (RF = 1) pour tenir dans 4 Go. La réplication sur trois nœuds est réalisée sur le cluster K3s de la VM de dev.
+
+## 10. Cassandra : réplication et cohérence
+
+- StatefulSet de 3 réplicas, service headless `cassandra`, un volume persistant par pod, snitch `GossipingPropertyFileSnitch`, datacenter `dc1`, démarrage ordonné (`OrderedReady`).
 - Keyspace : `CREATE KEYSPACE mobility WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3};`
-- **RF** = nombre de copies stockées (propriété du keyspace). **CL** = nombre de réplicas qui doivent répondre à une requête (choisi par requête). Avec RF=3 : ONE=1, QUORUM=2, ALL=3. Lecture forte si R + W > RF.
-- Topologie : **[À COMPLÉTER : coller `nodetool status mobility`]**
 
-| Scénario | Commande | CL | État des nœuds | Résultat | Interprétation |
-|---|---|---|---|---|---|
-| 1 sain | `cassandra_tests.sh s1` | ONE / QUORUM / ALL | 3 UN | | |
-| 2 un nœud down | `s2` | ONE / QUORUM / ALL | 2 UN, 1 DN | | |
-| 3 retour | `s3` | ALL | 3 UN | | |
-| 4 deux nœuds down | `s4` | ONE / QUORUM / ALL | 1 UN, 2 DN | | |
-| 5 cohérence | `s5` | écriture ONE, lectures ONE/QUORUM/ALL | 3 UN (hints désactivés) | | |
+Le facteur de réplication (RF) est le nombre de copies stockées de chaque donnée, c'est une propriété du keyspace. Le niveau de cohérence (CL) est le nombre de réplicas qui doivent répondre pour qu'une requête réussisse, il se choisit pour chaque requête. Avec RF = 3 : ONE demande 1 réponse, QUORUM 2 et ALL 3. Une lecture voit forcément la dernière écriture si R + W > RF, par exemple QUORUM en écriture et en lecture.
 
-Le journal complet est dans `docs/cassandra-results.log`. Les niveaux de cohérence ne remplacent pas une stratégie applicative de gestion des conflits (Cassandra applique « la dernière écriture gagne » selon l'horodatage).
+Les scénarios sont lancés avec `scripts/cassandra_tests.sh` (`setup`, `topology`, `s1` à `s5`, `restore`). Un nœud est rendu indisponible avec `kubectl scale statefulset cassandra --replicas=2` : le pod disparaît mais son volume est conservé.
 
-## 10. Monitoring
+| Scénario | État des nœuds | Comportement attendu | Explication |
+|---|---|---|---|
+| 1. Cluster sain | 3 UN | ONE, QUORUM et ALL réussissent | Les trois réplicas répondent |
+| 2. Un nœud arrêté | 2 UN, 1 DN | ONE et QUORUM réussissent, ALL échoue | Il reste deux réponses possibles |
+| 3. Retour du nœud | 3 UN | Le nœud rejoint l'anneau et récupère les écritures faites pendant la panne | Hinted handoff et `nodetool repair` |
+| 4. Deux nœuds arrêtés | 1 UN, 2 DN | ONE réussit, QUORUM et ALL échouent | Une seule réponse possible |
+| 5. Cohérence | 3 UN, hints désactivés | Une lecture ONE peut renvoyer l'ancienne valeur, QUORUM et ALL renvoient la nouvelle | R + W > RF garantit la dernière valeur |
 
-kube-prometheus-stack (Helm, `monitoring/values-kube-prometheus.yaml`). Prometheus collecte : métriques API (`http_requests_total`, `http_request_duration_seconds`, `mobility_last_ingestion_age_seconds`), pipeline (`pipeline_runs_total`, `pipeline_last_success_timestamp_seconds`, `pipeline_vehicles_collected`), Kubernetes (kube-state-metrics, cAdvisor). Dashboard Grafana « Urban Mobility — Supervision technique » : services up, nœuds Cassandra prêts, âge de l'ingestion, requêtes/s, latence p95, erreurs 5xx, pods non prêts, redémarrages, CPU/mémoire.
+Pour chaque scénario, le script affiche la commande, le niveau de cohérence, l'état des nœuds (`nodetool status`) et le résultat (OK ou ÉCHEC). Les sorties sont conservées dans `docs/cassandra-results.log`. Les niveaux de cohérence ne remplacent pas une gestion des conflits côté application : Cassandra applique la règle de la dernière écriture gagnante selon l'horodatage.
 
-Dashboard métier (Streamlit) = flotte de véhicules pour l'exploitant ; supervision (Grafana) = santé technique de la plateforme.
+## 11. Monitoring
 
-## 11. Installation et variables d'environnement
+La supervision est installée avec kube-prometheus-stack (Helm, `monitoring/values-kube-prometheus.yaml`). Prometheus collecte les métriques de l'API (`http_requests_total`, `http_request_duration_seconds`, `mobility_last_ingestion_age_seconds`), du pipeline (`pipeline_runs_total`, `pipeline_last_success_timestamp_seconds`, `pipeline_vehicles_collected`) et de Kubernetes (kube-state-metrics, cAdvisor).
 
-Voir `docs/GUIDE_TP.md` pour toutes les étapes.
+Le tableau de bord Grafana « Urban Mobility, supervision technique » affiche l'état de l'API et du pipeline, le nombre de nœuds Cassandra prêts sur 3, l'âge de la dernière ingestion, les requêtes par seconde, la latence p95, le taux d'erreurs 5xx, les pods non prêts, les redémarrages et la consommation CPU et mémoire par pod.
 
-| Variable | Défaut | Rôle |
+Le tableau de bord métier Streamlit sert à l'exploitant de la flotte. Grafana sert à l'équipe technique pour surveiller la plateforme.
+
+## 12. Installation et variables d'environnement
+
+L'installation complète est décrite dans `docs/GUIDE_TP.md` (VM de dev) et `docs/PRODUCTION.md` (VM de prod).
+
+| Variable | Valeur par défaut | Rôle |
 |---|---|---|
-| `DATABASE_URL` | postgres local | connexion PostgreSQL (Secret sur K8s) |
-| `CASSANDRA_HOSTS` | `localhost` | nœuds Cassandra (liste séparée par des virgules) |
-| `CASSANDRA_RF` / `CASSANDRA_DC` | `1` / `dc1` | réplication du keyspace |
-| `CASSANDRA_CONSISTENCY` | `LOCAL_QUORUM` | CL des écritures du pipeline |
-| `CASSANDRA_ENABLED` | `true` | désactiver Cassandra |
-| `INGEST_INTERVAL_SECONDS` | `300` | fréquence de collecte |
-| `WEATHER_LATITUDE` / `WEATHER_LONGITUDE` | Paris | point météo |
-| `API_URL` | `http://localhost:8000` | URL de l'API pour le dashboard |
+| `DATABASE_URL` | PostgreSQL local | Connexion PostgreSQL (Secret sur Kubernetes) |
+| `CASSANDRA_HOSTS` | `localhost` | Nœuds Cassandra, séparés par des virgules |
+| `CASSANDRA_RF` / `CASSANDRA_DC` | `1` / `dc1` | Réplication du keyspace |
+| `CASSANDRA_CONSISTENCY` | `LOCAL_QUORUM` | Niveau de cohérence des écritures du pipeline |
+| `CASSANDRA_ENABLED` | `true` | Active ou non l'écriture dans Cassandra |
+| `INGEST_INTERVAL_SECONDS` | `300` | Fréquence de collecte |
+| `WEATHER_LATITUDE` / `WEATHER_LONGITUDE` | Paris | Point météo |
+| `API_URL` | `http://localhost:8000` | Adresse de l'API pour le tableau de bord |
+| `DOCKERHUB_USER` / `IMAGE_TAG` | aucune | Images utilisées par `docker-compose.yml` en production |
+| `POSTGRES_PASSWORD` | aucune | Mot de passe PostgreSQL, uniquement dans `.env` |
+
+## 13. Difficultés rencontrées
+
+| Problème | Solution |
+|---|---|
+| Chrome passe par un proxy qui bloque les adresses des VM | Utilisation de Safari pour les interfaces web |
+| Le fond de carte CARTO demande une clé API | Remplacement par les tuiles OpenStreetMap |
+| SonarQube refuse les webhooks vers une adresse locale | Désactivation de la validation des webhooks locaux dans les paramètres de sécurité |
+| Le plugin Coverage de Jenkins refuse `coverage.xml` (doublons `__init__.py`) | Exclusion des `__init__.py` dans `.coveragerc` et `ignoreParsingErrors: true` |
+| Délai dépassé pendant le push vers Docker Hub | `"max-concurrent-uploads": 1` dans `/etc/docker/daemon.json` |
+| Erreur `libcrypto` au chargement de la clé SSH dans Jenkins | Clé privée recopiée en entier avec une ligne vide à la fin |
+| `rollout undo` impossible avec une seule révision | Le retour arrière demande au moins deux déploiements |
+| Mémoire limitée (16 Go pour les deux VM) | Heap Cassandra réduit, limites sur les pods, SonarQube arrêté si nécessaire |

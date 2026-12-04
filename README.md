@@ -1,186 +1,190 @@
-# EFREI – Real-Time Urban Mobility Intelligence
+# Olist Data Platform – M1 Data Engineering
 
-> 📘 **Guide pas à pas du TP : [docs/GUIDE_TP.md](docs/GUIDE_TP.md)** — Documentation du projet : [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md)
+## Problematique business
 
-**Classe : DE2 | Matière : Intégration et déploiement continu | Projet individuel**
+Analyse de la performance e-commerce **Olist** (Bresil) :
+- Quels vendeurs generent le plus de revenus ?
+- Comment evolue le chiffre d'affaires mensuel ?
+- Quel est l'impact des delais de livraison sur la satisfaction client ?
 
-Ce dépôt fournit un point de départ commun pour le projet *Real-Time Urban Mobility Intelligence*. Il contient deux clients Python permettant de vérifier l'accès aux sources de données publiques Dott GBFS et Open-Meteo, ainsi qu'un programme de démonstration.
+## Donnees (3 sources)
 
-> Le Starter Kit n'est pas la solution du projet. Vous devez concevoir et développer le pipeline Data, les stockages, le backend, le frontend, les tests, la chaîne CI/CD, les images Docker, le déploiement Kubernetes et le monitoring. Le cahier des charges détaillé sera fourni séparément.
+| # | Dataset | Format | Traitement | Lignes |
+|---|---------|--------|------------|--------|
+| 1 | olist_order_items_dataset.csv | CSV | feeder.py | ~112 000 |
+| 2 | olist_order_reviews_dataset.csv | CSV | feeder.py | ~104 000 |
+| 3 | olist_orders_dataset.csv | CSV → SQLite | csv_to_sql.py | ~99 000 |
+| | **Total** | | | **~315 000 lignes** |
 
-## 1. Contexte
+## Architecture Medallion
 
-Une entreprise de mobilité souhaite superviser une flotte de vélos électriques à Paris. Les données doivent être collectées, contrôlées, historisées et exposées dans une application Web de supervision.
+```
+3 CSV (source)
+     │
+     ▼  csv_to_sql.py  → orders.db (SQLite)
+     ▼  feeder.py      → HDFS /raw/olist/ (Parquet partitionne year/month/day)
+     ▼  processor.py   → HDFS /silver/olist/ (jointure + validation + window functions)
+     ▼  datamart.py    → PostgreSQL (4 datamarts)
+     ▼
+API FastAPI (JWT) + Dashboard Streamlit
+```
 
-Vous devez transformer ce socle en une plateforme Full-Stack Data & DevOps :
-- ingestion et transformation des données ;
-- stockage PostgreSQL et Cassandra ;
-- API backend avec FastAPI ;
-- application de supervision interactive : Python (Streamlit) ou JavaScript (React) au choix ;
+## Structure du projet
 
-- tests et qualité logicielle avec SonarQube ;
-- CI/CD avec Jenkins et GitHub ;
-- images Docker publiées sur Docker Hub ;
-- déploiement Kubernetes sur Minikube ;
-- monitoring Prometheus et Grafana.
+```
+olist-data-platform/
+├── docker-compose.yml
+├── hadoop.env
+├── hadoop-hive.env
+├── source/                    ← Deposer les CSV ici
+├── pipeline/
+│   ├── csv_to_sql.py          ← Etape 0 : CSV orders → SQLite
+│   ├── feeder.py              ← Etape 1 : 2 CSV → HDFS /raw
+│   ├── processor.py           ← Etape 2 : RAW + SQLite → /silver
+│   ├── datamart.py            ← Etape 3 : Silver → PostgreSQL
+│   ├── run.sh
+│   ├── logs/
+│   └── jars/
+├── api/
+│   ├── main.py
+│   ├── requirements.txt
+│   └── Dockerfile
+├── dashboard/
+│   ├── app.py
+│   ├── requirements.txt
+│   └── Dockerfile
+└── sql/
+    └── init.sql
+```
 
-## 2. Sources de données
+## Setup
 
-### Dott – GBFS
-- Flux de découverte : https://gbfs.api.ridedott.com/public/v2/paris/gbfs.json
-- Flux véhicules : `free_bike_status`
-- Flux stations/points virtuels : `station_information` et `station_status`
-- Documentation du standard : https://gbfs.org/
+### 1. Prerequis
+- Docker Desktop (16 Go RAM recommandes)
+- Python 3 (sur le Mac pour csv_to_sql.py)
 
-Le flux est public et ne nécessite pas de clé API au moment de la préparation du Starter Kit. Sa disponibilité, ses champs et ses conditions d'accès peuvent évoluer. Vous devez gérer les erreurs et vérifier les données reçues.
-
-**Important :** dans les données Dott observées pendant la préparation, `station_information` et `station_status` décrivent notamment des points virtuels et ne doivent pas être interprétés automatiquement comme des stations physiques avec des vélos en station. Le flux `free_bike_status` est la source principale pour les véhicules géolocalisés.
-
-### Open-Meteo
-- Documentation : https://open-meteo.com/en/docs
-- API actuelle : https://api.open-meteo.com/v1/forecast
-
-L'accès public de base ne nécessite pas de clé API, sous réserve des conditions d'utilisation et limites applicables. Respecter les conditions de licence et d'attribution.
-
-## 3. Choix technologique du tableau de bord
-
-Le développement du tableau de bord est obligatoire, mais le choix de la technologie est libre entre deux options.
-
-### Option A – Python
-
-- Streamlit : interface et composants interactifs ;
-- Pandas : manipulation des données ;
-- Plotly : graphiques interactifs ;
-- Folium ou PyDeck : cartographie interactive.
-
-### Option B – JavaScript
-
-- React : interface utilisateur ;
-- JavaScript : langage de développement (TypeScript facultatif) ;
-- Recharts : graphiques interactifs ;
-- React Leaflet : cartographie interactive.
-
-Les deux options sont équivalentes dans l'évaluation. Vous choisissez une seule technologie.
-
-Dans les deux cas, le tableau de bord doit consommer les données du backend FastAPI et respecter les mêmes exigences fonctionnelles : KPI, graphiques, carte interactive, filtres et actualisation des données.
-
-### Prérequis
-
-- Python 3.11 ou supérieur recommandé ;
-- Git ;
-- Connexion Internet ;
-- VS Code ou autre éditeur ;
-- Node.js uniquement si vous choisissez React.
-
-
-
-## 4. Démarrage rapide
-
-### Linux / macOS
+### 2. Cloner et preparer
 
 ```bash
-git clone <URL_DU_DEPOT_FORK>
-cd efrei-real-time-urban-mobility-starter
+git clone https://github.com/TON_USERNAME/olist-data-platform.git
+cd olist-data-platform
 
-python3 -m venv .venv
-source .venv/bin/activate
+mkdir -p source pipeline/logs pipeline/jars
 
-pip install -r requirements.txt
-python -m starter.main
+# Copier les CSV Olist dans source/
+cp /chemin/vers/*.csv source/
+
+# Telecharger les drivers JDBC
+curl -L https://jdbc.postgresql.org/download/postgresql-42.7.3.jar -o pipeline/jars/postgresql-42.7.3.jar
 ```
 
-### Windows PowerShell
+### 3. Lancer l'infrastructure
 
-```powershell
-git clone <URL_DU_DEPOT_FORK>
-cd efrei-real-time-urban-mobility-starter
-
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-
-pip install -r requirements.txt
-python -m starter.main
+```bash
+docker compose up -d
 ```
 
-Le programme doit afficher un aperçu des véhicules Dott et les conditions météo actuelles de Paris.
+### 4. Executer le pipeline
 
-## 5. Structure du dépôt
+```bash
+# Etape 0 : Transformer orders CSV en SQLite (sur le Mac)
+python3 pipeline/csv_to_sql.py \
+  --input source/olist_orders_dataset.csv \
+  --output source/orders.db
 
-```text
-starter/
-  api/
-    dott_api.py
-    weather_api.py
-  main.py
-data/
-  sample.json
-frontend/
-backend/
-data_pipeline/
-database/
-tests/
-k8s/
-monitoring/
-docs/
+# Etape 1 : Feeder (CSV → HDFS raw)
+docker exec -it spark-master /spark/bin/spark-submit \
+  --master spark://spark-master:7077 \
+  --num-executors 2 --executor-cores 2 --executor-memory 1g \
+  /opt/pipeline/feeder.py
+
+# Etape 2 : Processor (RAW → Silver)
+docker exec -it spark-master /spark/bin/spark-submit \
+  --master spark://spark-master:7077 \
+  --num-executors 2 --executor-cores 2 --executor-memory 1g \
+  /opt/pipeline/processor.py
+
+# Etape 3 : Datamart (Silver → PostgreSQL)
+docker exec -it spark-master /spark/bin/spark-submit \
+  --master spark://spark-master:7077 \
+  --num-executors 2 --executor-cores 2 --executor-memory 1g \
+  --jars /opt/pipeline/jars/postgresql-42.7.3.jar \
+  /opt/pipeline/datamart.py \
+  --input_path hdfs://namenode:9000/data/silver/olist \
+  --jdbc_url jdbc:postgresql://postgres:5432/olist_dw \
+  --jdbc_user olist --jdbc_pass olist123 \
+  --year $(date +%Y) --month $(date +%-m) --day $(date +%-d)
 ```
 
-Les dossiers `frontend`, `backend`, `data_pipeline`, `database`, `tests`, `k8s` et `monitoring` contiennent des points de repère : ils sont à compléter par vos soins.
+## Interfaces
 
-## 6. Données d'exemple
+| Service | URL |
+|---------|-----|
+| HDFS NameNode | http://localhost:9870 |
+| Spark Master | http://localhost:8080 |
+| YARN Resource Manager | http://localhost:8088 |
+| API Swagger | http://localhost:8000/docs |
+| Dashboard Streamlit | http://localhost:8501 |
 
-`data/sample.json` contient un petit jeu **fictif** servant à comprendre la structure possible des données. Il ne doit pas être présenté comme un relevé réel de l'API.
+## API (FastAPI + JWT)
 
-Les données réelles doivent être récupérées depuis les sources API. Pour le développement, vous pouvez également utiliser des fixtures de test contrôlées.
+```bash
+# Obtenir un token
+curl -X POST http://localhost:8000/token \
+  -d "username=admin&password=secret"
 
-## 7. Repères de qualité des données
+# Interroger un datamart
+curl -H "Authorization: Bearer TON_TOKEN" \
+  "http://localhost:8000/datamarts/seller-performance?page=1&page_size=20"
+```
 
-Pour les véhicules, examiner notamment :
-- `bike_id` : identifiant du véhicule ;
-- `vehicle_type_id` : type de véhicule ;
-- `lat`, `lon` : coordonnées ;
-- `current_fuel_percent` : valeur d'énergie/carburant fournie par le flux ;
-- `current_range_meters` : autonomie estimée en mètres ;
-- `is_disabled`, `is_reserved` : indicateurs d'état ;
-- `last_reported` : date de dernière remontée.
+## Choix techniques
 
-Ne pas supposer que toutes les valeurs sont présentes, valides ou actualisées. Contrôler les bornes, les valeurs nulles, les doublons et la fraîcheur des données.
+### Partitionnement
+Partitionnement par `year/month/day` sur raw et silver pour le **partition pruning** et l'idempotence des traitements quotidiens.
 
-Conversions courantes à vérifier :
-- pourcentage : `current_fuel_percent * 100` si la valeur source est comprise entre 0 et 1 ;
-- autonomie en km : `current_range_meters / 1000`.
+### Configuration Spark
+- `--num-executors 2` : 2 workers disponibles dans Docker
+- `--executor-cores 2` : correspond a SPARK_WORKER_CORES=2
+- `--executor-memory 1g` : laisse de la marge au systeme (workers configures a 2g)
+- `spark.sql.shuffle.partitions=4` : adapte au volume de 315k lignes
 
-La notion de « disponible » doit être définie et définie et documentée par vos soins. La combinaison `not is_disabled and not is_reserved` est une règle métier simplifiée, pas une garantie de disponibilité commerciale.
+### Datamarts
+4 tables PostgreSQL couvrant les axes business :
+- `dm_order_status_performance` : performance par statut
+- `dm_seller_performance` : classement des vendeurs
+- `dm_monthly_revenue` : evolution mensuelle
+- `dm_review_distribution` : satisfaction clients
 
-## 8. Règles de travail
+### Pagination API
+LIMIT/OFFSET PostgreSQL, page_size par defaut 20, maximum 100.
 
-- Travail individuel.
-- Vous travaillez sur votre fork et votre propre dépôt.
-- Ne jamais committer de mot de passe, token, clé ou fichier `.env`.
-- Documenter les choix d'architecture.
-- Les données affichées dans l'application doivent provenir du backend et des bases de données, pas de valeurs codées en dur.
-- Respecter les limites et conditions d'utilisation des API publiques.
+## Regles de validation (processor.py)
 
-## 9. Documentation complémentaire
+| # | Source | Regle |
+|---|--------|-------|
+| R1 | items | order_id non null |
+| R2 | items | price > 0 |
+| R3 | items | freight_value >= 0 |
+| R4 | reviews | review_score entre 1 et 5 |
+| R5 | orders | order_status non null |
 
-- Dott / GBFS : https://gbfs.org/
-- Open-Meteo : https://open-meteo.com/en/docs
-- FastAPI : https://fastapi.tiangolo.com/
-- Streamlit : https://docs.streamlit.io/
-- Plotly : https://plotly.com/python/
-- Folium : https://python-visualization.github.io/folium/
-- React : https://react.dev/
-- Recharts : https://recharts.org/
-- React Leaflet : https://react-leaflet.js.org/
-- PostgreSQL : https://www.postgresql.org/docs/
-- Apache Cassandra : https://cassandra.apache.org/doc/
-- Jenkins : https://www.jenkins.io/doc/
-- SonarQube : https://docs.sonarsource.com/
-- Docker : https://docs.docker.com/
-- Kubernetes : https://kubernetes.io/docs/
-- Prometheus : https://prometheus.io/docs/
-- Grafana : https://grafana.com/docs/
+## Resultats
 
----
+- **Revenu total** : R$ 15,915,872
+- **Commandes traitees** : 113,314
+- **Vendeurs analyses** : 3,095
+- **Periode** : Oct 2016 – Aug 2018
 
-**EFREI – Starter Kit pédagogique.** Le sujet détaillé, les critères d'acceptation, les livrables et le barème seront communiqués dans le cahier des charges du TP.
+## Bareme couvert
 
+- Ingestion raw (2 pts) : feeder.py avec partitionnement year/month/day
+- Traitement silver (4 pts) : 5 regles de validation, jointure 3 sources, 2 window functions
+- Logs (1 pt) : feeder.txt, processor.txt, datamart.txt
+- Problematique business (1 pt) : performance e-commerce Olist
+- Analyse business (1.5 pts) : 4 axes d'analyse
+- Datamarts (4 pts) : 4 tables PostgreSQL via JDBC
+- API (2 pts) : FastAPI, JWT, pagination
+- Visualisation (1.5 pts) : Streamlit, 4 graphiques Plotly
+- Architecture modulaire (1 pt) : 4 scripts paramétrables
+- Video (2 pts) : demonstration complete du pipeline
