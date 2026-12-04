@@ -21,7 +21,7 @@ pipeline {
         DOCKERHUB_USER = 'tito2025'          // <-- à remplacer
         DEPLOY_HOST    = 'host.docker.internal'        // serveur K3s (ici la VM elle-même)
         DEPLOY_USER    = 'deploy'
-        PROD_HOST      = 'IP_PROD'                  // <-- IP de la VM de prod (multipass list)
+        PROD_HOST      = '192.168.252.3'                  // <-- IP de la VM de prod (multipass list)
         NAMESPACE      = 'mobility'
         IMAGE_PREFIX   = "${DOCKERHUB_USER}/urban-mobility"
     }
